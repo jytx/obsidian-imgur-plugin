@@ -4,13 +4,16 @@ import {
 	ButtonComponent,
 	Editor,
 	MarkdownView,
+	Menu,
 	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
 	requestUrl,
 	Setting,
+	TAbstractFile,
 	TFile,
+	TFolder,
 } from "obsidian";
 
 interface ImgurPluginSettings {
@@ -26,6 +29,24 @@ interface ImgurPluginSettings {
 	enableFileUpload: boolean;
 	allowedFileExtensions: string;
 	customDomain: string;
+	manualUploadMode: boolean;
+	namingPattern: string;
+	markdownSyncEnabled: boolean;
+	markdownSyncPrefix: string;
+	markdownSyncState: Record<string, MarkdownSyncStateEntry>;
+}
+
+interface MarkdownSyncStateEntry {
+	localHash: string;
+	remoteETag: string;
+}
+
+interface AttachmentLink {
+	raw: string;
+	path: string;
+	alt: string;
+	isImage: boolean;
+	isExternal: boolean;
 }
 
 const DEFAULT_SETTINGS: ImgurPluginSettings = {
@@ -41,6 +62,11 @@ const DEFAULT_SETTINGS: ImgurPluginSettings = {
 	enableFileUpload: false,
 	allowedFileExtensions: "pdf,mp3,mp4,wav,doc,docx,xls,xlsx,ppt,pptx,zip,mov,webm",
 	customDomain: "",
+	manualUploadMode: false,
+	namingPattern: "{notename}-{timestamp}-{counter}",
+	markdownSyncEnabled: false,
+	markdownSyncPrefix: ".obsidian-imgur-notes",
+	markdownSyncState: {},
 };
 
 export default class ImgurPlugin extends Plugin {
@@ -50,6 +76,9 @@ export default class ImgurPlugin extends Plugin {
 	private backupLocks: Map<string, Promise<void>> = new Map();
 	// 备份同步防抖定时器
 	private backupSyncTimers: Map<string, NodeJS.Timeout> = new Map();
+	// 新建附件上传的延迟任务，用于补齐移动端附件按钮不触发编辑器拖拽/粘贴事件的问题。
+	private pendingAutoUploads: Map<string, number> = new Map();
+	private markdownSyncInProgress = false;
 
 	async onload() {
 		console.log("=== ImgurPlugin 开始加载 ===");
@@ -127,6 +156,32 @@ export default class ImgurPlugin extends Plugin {
 		// 注册图片大小调整功能
 		this.registerImageResizer();
 
+		// 让旧版 *width 写法在表格等所有 Markdown 渲染上下文中一致生效。
+		this.registerMarkdownPostProcessor((el) => {
+			el.querySelectorAll("img").forEach((img) => {
+				const widthMatch = (img.getAttribute("alt") || "").match(
+					/\*(\d+)$/,
+				);
+				if (!widthMatch) return;
+
+				const width = Number.parseInt(widthMatch[1], 10);
+				if (width >= 50) {
+					(img as HTMLImageElement).style.width = `${width}px`;
+					(img as HTMLImageElement).style.height = "auto";
+				}
+			});
+		});
+
+		// Android/iOS 从附件按钮插入文件时，不会触发 editor-drop 或 editor-paste。
+		// 监听新建附件并在链接写入笔记后补上传，桌面端也可作为兜底。
+		this.registerEvent(
+			this.app.vault.on("create", (file) => {
+				if (file instanceof TFile) {
+					this.scheduleAutoUploadForNewAttachment(file);
+				}
+			}),
+		);
+
 		this.registerEvent(
 			this.app.workspace.on(
 				"editor-drop",
@@ -136,8 +191,6 @@ export default class ImgurPlugin extends Plugin {
 					markdownView: MarkdownView,
 				) => {
 					console.log("检测到拖拽事件");
-					evt.preventDefault();
-					evt.stopPropagation();
 
 					const files = evt.dataTransfer?.files;
 					console.log("拖拽的文件数量:", files?.length || 0);
@@ -146,6 +199,15 @@ export default class ImgurPlugin extends Plugin {
 						console.log("没有检测到文件，退出处理");
 						return;
 					}
+
+					// 手动模式交给 Obsidian 的原生附件流程处理，以确保文件真实保存到 vault。
+					if (this.settings.manualUploadMode) {
+						console.log("手动上传模式：交由 Obsidian 插入本地附件");
+						return;
+					}
+
+					evt.preventDefault();
+					evt.stopPropagation();
 
 					for (let i = 0; i < files.length; i++) {
 						const file = files[i];
@@ -241,6 +303,12 @@ export default class ImgurPlugin extends Plugin {
 
 					if (!files || files.length === 0) {
 						console.log("没有检测到文件，退出处理");
+						return;
+					}
+
+					// 手动模式交给 Obsidian 的原生附件流程处理，以确保文件真实保存到 vault。
+					if (this.settings.manualUploadMode) {
+						console.log("手动上传模式：交由 Obsidian 插入本地附件");
 						return;
 					}
 
@@ -340,6 +408,11 @@ export default class ImgurPlugin extends Plugin {
 							}
 
 							try {
+								if (this.settings.enableFileUpload) {
+									await this.syncNoteAttachments(file);
+									return;
+								}
+
 								const content = await this.app.vault.read(file);
 
 								// 查找所有图片引用（包括本地wiki格式和云端URL）
@@ -495,29 +568,24 @@ export default class ImgurPlugin extends Plugin {
 									console.log(`处理外链图片: ${imageUrl}`);
 
 									try {
-										// 从URL获取图片
-										const response = await fetch(imageUrl, {
-											mode: "cors",
-										});
-										if (!response.ok) {
-											throw new Error(
-												`HTTP ${response.status}`,
-											);
-										}
+									// requestUrl 使用 Obsidian 的网络层，不受 app:// 的浏览器 CORS 限制。
+									const response = await requestUrl({
+										url: imageUrl,
+										method: "GET",
+									});
 
-										// 优先使用响应头中的Content-Type，其次从URL推断
-										let mimeType =
-											response.headers.get(
-												"content-type",
-											) || "image/png";
+									// 优先使用响应头中的 Content-Type，其次从 URL 推断。
+									let mimeType =
+										response.headers["content-type"] || "image/png";
 										// 清理MIME类型，只保留主类型
 										if (mimeType.includes(";")) {
 											mimeType =
 												mimeType.split(";")[0].trim();
 										}
 
-										// 使用 blob() 获取图片数据
-										const imageBlob = await response.blob();
+									const imageBlob = new Blob([response.arrayBuffer], {
+										type: mimeType,
+									});
 
 										// 从URL提取文件名
 										const urlPath =
@@ -971,6 +1039,55 @@ export default class ImgurPlugin extends Plugin {
 			}),
 		);
 
+		// 手动上传模式下，允许在编辑器中选中一个或多个本地附件链接后按需上传。
+		this.registerEvent(
+			this.app.workspace.on(
+				"editor-menu",
+				(menu: Menu, editor: Editor, view: MarkdownView) => {
+					const selection = editor.getSelection();
+					const links = this.extractAttachmentLinks(selection).filter(
+						(link) => !link.isExternal,
+					);
+					if (!selection.trim() || links.length === 0) return;
+
+					menu.addItem((item) => {
+						item.setTitle("上传附件到 COS")
+							.setIcon("upload-cloud")
+							.onClick(async () => {
+								if (!this.uploader) {
+									new Notice("COS 上传器未初始化，请检查配置");
+									return;
+								}
+
+								const currentFile = view.file;
+								if (!currentFile) {
+									new Notice("未找到当前笔记");
+									return;
+								}
+
+								const result = await this.uploadLocalAttachmentLinks(
+									currentFile,
+									selection,
+									links,
+								);
+								if (result.uploadedCount > 0) {
+									editor.replaceSelection(result.content);
+									new Notice(
+										`成功上传 ${result.uploadedCount} 个附件到 COS${
+											result.failedCount > 0
+												? `，${result.failedCount} 个失败`
+												: ""
+										}`,
+									);
+								} else if (result.failedCount > 0) {
+									new Notice(`附件上传失败，共 ${result.failedCount} 个`);
+								}
+							});
+					});
+				},
+			),
+		);
+
 		// 添加图片管理命令
 		this.addCommand({
 			id: "manage-cos-images",
@@ -981,6 +1098,54 @@ export default class ImgurPlugin extends Plugin {
 					return;
 				}
 				new ImageManagerModal(this.app, this.uploader).open();
+			},
+		});
+
+		this.addCommand({
+			id: "sync-all-vault-attachments-to-cos",
+			name: "批量同步库内附件到 COS",
+			callback: async () => {
+				if (!this.uploader) {
+					new Notice("请先配置 COS 设置");
+					return;
+				}
+				const confirmed = await this.showOperationConfirm(
+					"批量同步附件",
+					"将扫描库内全部 Markdown 笔记，把本地图片和允许的附件上传到 COS，并替换链接。不会删除本地文件。",
+				);
+				if (confirmed) await this.syncAllVaultAttachments();
+			},
+		});
+
+		this.addCommand({
+			id: "download-all-cos-attachments-to-vault",
+			name: "批量下载 COS 附件到本地",
+			callback: async () => {
+				if (!this.uploader) {
+					new Notice("请先配置 COS 设置");
+					return;
+				}
+				const confirmed = await this.showOperationConfirm(
+					"批量下载 COS 附件",
+					"将扫描库内全部 Markdown 笔记，只下载当前 COS 配置生成的链接，保存到 Obsidian 的附件目录并替换链接。不会删除 COS 中的文件。",
+				);
+				if (confirmed) await this.downloadAllCosAttachments();
+			},
+		});
+
+		this.addCommand({
+			id: "sync-markdown-notes-with-cos",
+			name: "双向同步 Markdown 笔记与 COS",
+			callback: async () => {
+				if (!this.uploader) {
+					new Notice("请先配置 COS 设置");
+					return;
+				}
+				const confirmed = await this.showOperationConfirm(
+					"双向同步 Markdown 笔记",
+					"将同步本地与 COS 中的 Markdown 笔记。双方同时改动时，较新的版本会成为主版本，较旧版本会保留为本地 conflict 副本；删除不会自动传播。",
+				);
+				if (confirmed) await this.syncMarkdownVault();
 			},
 		});
 
@@ -1125,9 +1290,79 @@ export default class ImgurPlugin extends Plugin {
 			}),
 		);
 
+		// 笔记改名后同步其备份目录与备份 Markdown 文件，避免备份孤立在旧名称下。
+		this.registerEvent(
+			this.app.vault.on(
+				"rename",
+				async (file: TAbstractFile, oldPath: string) => {
+					if (!(file instanceof TFile) || file.extension !== "md") return;
+					if (file.name.endsWith("-backup.md")) return;
+
+					const oldBasename =
+						oldPath.split("/").pop()?.replace(/\.md$/, "") || "";
+					const newBasename = file.basename;
+					if (!oldBasename || oldBasename === newBasename) return;
+
+					const oldParentPath = oldPath.substring(
+						0,
+						oldPath.lastIndexOf("/"),
+					);
+					const backupRoot = this.settings.backupPath
+						? this.settings.backupPath.replace(/^\/+|\/+$/g, "")
+						: oldParentPath
+							? `${oldParentPath}/备份`
+							: "备份";
+					const oldBackupFolderPath = `${backupRoot}/${oldBasename}`;
+					const oldBackupFolder = this.app.vault.getAbstractFileByPath(
+						oldBackupFolderPath,
+					);
+					if (!(oldBackupFolder instanceof TFolder)) return;
+
+					const newBackupFolderPath = `${backupRoot}/${newBasename}`;
+					if (
+						this.app.vault.getAbstractFileByPath(newBackupFolderPath)
+					) {
+						new Notice(
+							`未同步备份：目标目录已存在（${newBackupFolderPath}）`,
+						);
+						return;
+					}
+
+					try {
+						await this.app.vault.rename(
+							oldBackupFolder,
+							newBackupFolderPath,
+						);
+						const oldBackupFile = this.app.vault.getAbstractFileByPath(
+							`${newBackupFolderPath}/${oldBasename}-backup.md`,
+						);
+						if (oldBackupFile instanceof TFile) {
+							await this.app.vault.rename(
+								oldBackupFile,
+								`${newBackupFolderPath}/${newBasename}-backup.md`,
+							);
+						}
+						new Notice(`备份已同步更新：${oldBasename} → ${newBasename}`);
+					} catch (error) {
+						console.error("重命名备份失败:", error);
+						new Notice(`备份同步更新失败：${this.errorMessage(error)}`);
+					}
+				},
+			),
+		);
+
 		this.addSettingTab(new ImgurSettingTab(this.app, this, initUploader));
 
-		this.registerInterval(window.setInterval(() => {}, 5 * 60 * 1000));
+		this.registerInterval(
+			window.setInterval(() => {
+				if (this.settings.markdownSyncEnabled && this.uploader) {
+					void this.syncMarkdownVault();
+				}
+			}, 5 * 60 * 1000),
+		);
+		if (this.settings.markdownSyncEnabled && this.uploader) {
+			void this.syncMarkdownVault();
+		}
 
 		console.log("=== ImgurPlugin 加载完成 ===");
 	}
@@ -1141,6 +1376,10 @@ export default class ImgurPlugin extends Plugin {
 			clearTimeout(timer);
 		}
 		this.backupSyncTimers.clear();
+		for (const timer of this.pendingAutoUploads.values()) {
+			window.clearTimeout(timer);
+		}
+		this.pendingAutoUploads.clear();
 		new Notice("你的图床插件已卸载!");
 	}
 
@@ -1854,31 +2093,754 @@ export default class ImgurPlugin extends Plugin {
 	}
 
 	private isImageFile(file: TFile): boolean {
-		// 图片文件扩展名
-		const imageExts = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
-		if (imageExts.includes(file.extension.toLowerCase())) {
-			return true;
-		}
-		// 检查是否为允许的非图片附件
-		if (this.settings.enableFileUpload) {
-			const allowedExts = this.settings.allowedFileExtensions
-				.split(",")
-				.map((e) => e.trim().toLowerCase())
-				.filter((e) => e.length > 0);
-			return allowedExts.includes(file.extension.toLowerCase());
-		}
-		return false;
+		return this.isUploadableAttachment(file);
 	}
 
 	// 检查拖拽/粘贴的文件是否为允许上传的非图片文件
 	private isAllowedFile(file: File): boolean {
 		if (!this.settings.enableFileUpload) return false;
 		const ext = file.name.split(".").pop()?.toLowerCase() || "";
-		const allowedExts = this.settings.allowedFileExtensions
+		return this.getAllowedFileExtensions().includes(ext);
+	}
+
+	private getAllowedFileExtensions(): string[] {
+		return this.settings.allowedFileExtensions
 			.split(",")
-			.map((e) => e.trim().toLowerCase())
-			.filter((e) => e.length > 0);
-		return allowedExts.includes(ext);
+			.map((extension) => extension.trim().replace(/^\./, "").toLowerCase())
+			.filter((extension) => extension.length > 0);
+	}
+
+	private isImageAttachment(file: TFile): boolean {
+		return [
+			"png",
+			"jpg",
+			"jpeg",
+			"gif",
+			"svg",
+			"webp",
+			"bmp",
+			"avif",
+			"tif",
+			"tiff",
+		].includes(file.extension.toLowerCase());
+	}
+
+	private isUploadableAttachment(file: TFile): boolean {
+		return (
+			this.isImageAttachment(file) ||
+			(this.settings.enableFileUpload &&
+				this.getAllowedFileExtensions().includes(
+					file.extension.toLowerCase(),
+				))
+		);
+	}
+
+	private extractAttachmentLinks(content: string): AttachmentLink[] {
+		const links: AttachmentLink[] = [];
+		const wikiLinkRegex = /(!?)\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g;
+		let match: RegExpExecArray | null;
+
+		while ((match = wikiLinkRegex.exec(content)) !== null) {
+			const path = match[2].trim();
+			if (!path) continue;
+			links.push({
+				raw: match[0],
+				path,
+				alt: (match[3] || "").trim(),
+				isImage: match[1] === "!",
+				isExternal: this.isHttpUrl(path),
+			});
+		}
+
+		const markdownLinkRegex =
+			/(!?)\[([^\]]*)\]\((?:<([^>]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
+		while ((match = markdownLinkRegex.exec(content)) !== null) {
+			const path = (match[3] || match[4] || "").trim();
+			if (!path) continue;
+			links.push({
+				raw: match[0],
+				path,
+				alt: match[2].trim(),
+				isImage: match[1] === "!",
+				isExternal: this.isHttpUrl(path),
+			});
+		}
+
+		return links;
+	}
+
+	private isHttpUrl(path: string): boolean {
+		return /^https?:\/\//i.test(path);
+	}
+
+	private findAttachmentFile(
+		linkPath: string,
+		currentFile: TFile,
+	): TFile | null {
+		const pathWithoutSubpath = linkPath.split("#")[0];
+		let decodedPath = pathWithoutSubpath;
+		try {
+			decodedPath = decodeURIComponent(pathWithoutSubpath);
+		} catch {
+			// 保持原路径，避免编码异常导致整个同步失败。
+		}
+
+		const resolved = this.app.metadataCache.getFirstLinkpathDest(
+			decodedPath,
+			currentFile.path,
+		);
+		if (resolved instanceof TFile) return resolved;
+
+		let file = this.app.vault.getAbstractFileByPath(decodedPath);
+		if (file instanceof TFile) return file;
+
+		if (currentFile.parent) {
+			file = this.app.vault.getAbstractFileByPath(
+				`${currentFile.parent.path}/${decodedPath}`,
+			);
+			if (file instanceof TFile) return file;
+		}
+
+		const filename = decodedPath.split("/").pop() || decodedPath;
+		return (
+			this.app.vault.getFiles().find((candidate) => candidate.name === filename) ||
+			null
+		);
+	}
+
+	private getMimeType(extension: string): string {
+		const mimeTypes: Record<string, string> = {
+			pdf: "application/pdf",
+			mp3: "audio/mpeg",
+			mp4: "video/mp4",
+			wav: "audio/wav",
+			doc: "application/msword",
+			docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			xls: "application/vnd.ms-excel",
+			xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+			ppt: "application/vnd.ms-powerpoint",
+			pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+			zip: "application/zip",
+			mov: "video/quicktime",
+			webm: "video/webm",
+			png: "image/png",
+			jpg: "image/jpeg",
+			jpeg: "image/jpeg",
+			gif: "image/gif",
+			svg: "image/svg+xml",
+			webp: "image/webp",
+			bmp: "image/bmp",
+			avif: "image/avif",
+		};
+		return mimeTypes[extension.toLowerCase()] || "application/octet-stream";
+	}
+
+	private buildRemoteAttachmentLink(
+		link: AttachmentLink,
+		file: TFile,
+		result: { url: string; displayName: string },
+	): string {
+		if (!this.isImageAttachment(file)) {
+			return `[${link.alt || file.name}](${result.url})`;
+		}
+
+		const wikiWidth = link.raw.match(/\|(\d+)\]\]$/)?.[1];
+		const markdownWidth = link.alt.match(/\*(\d+)$/)?.[1];
+		const widthSuffix = wikiWidth || markdownWidth ? `*${wikiWidth || markdownWidth}` : "";
+		return `![${result.displayName}${widthSuffix}](${result.url})`;
+	}
+
+	private async uploadLocalAttachmentLinks(
+		currentFile: TFile,
+		content: string,
+		links: AttachmentLink[],
+	): Promise<{ content: string; uploadedCount: number; failedCount: number }> {
+		if (!this.uploader) {
+			throw new Error("COS 上传器未初始化，请检查配置");
+		}
+
+		let newContent = content;
+		let uploadedCount = 0;
+		let failedCount = 0;
+		const uploadedFiles = new Map<
+			string,
+			{ url: string; displayName: string }
+		>();
+		const noteInfo = {
+			noteName: currentFile.basename || "未命名",
+			notePath: currentFile.path,
+		};
+
+		for (const link of links) {
+			if (link.isExternal) continue;
+			const file = this.findAttachmentFile(link.path, currentFile);
+			if (!file || !this.isUploadableAttachment(file)) {
+				console.log(`跳过不支持或不存在的本地附件: ${link.path}`);
+				failedCount++;
+				continue;
+			}
+
+			try {
+				let result = uploadedFiles.get(file.path);
+				if (!result) {
+					const arrayBuffer = await this.app.vault.readBinary(file);
+					const fileToUpload = new File(
+						[new Blob([arrayBuffer])],
+						file.name.replace(/\s/g, ""),
+						{ type: this.getMimeType(file.extension) },
+					);
+					result = await this.uploader.uploadFile(
+						fileToUpload,
+						undefined,
+						noteInfo,
+					);
+					uploadedFiles.set(file.path, result);
+				}
+
+				const replacement = this.buildRemoteAttachmentLink(link, file, result);
+				newContent = newContent.replace(link.raw, () => replacement);
+				uploadedCount++;
+			} catch (error) {
+				console.error(`上传附件失败: ${link.path}`, error);
+				failedCount++;
+			}
+		}
+
+		return { content: newContent, uploadedCount, failedCount };
+	}
+
+	private async uploadExternalImageLinks(
+		currentFile: TFile,
+		content: string,
+		links: AttachmentLink[],
+	): Promise<{ content: string; uploadedCount: number; failedCount: number }> {
+		if (!this.uploader) {
+			throw new Error("COS 上传器未初始化，请检查配置");
+		}
+
+		let newContent = content;
+		let uploadedCount = 0;
+		let failedCount = 0;
+		const uploadedUrls = new Map<string, { url: string; displayName: string }>();
+		const noteInfo = {
+			noteName: currentFile.basename || "未命名",
+			notePath: currentFile.path,
+		};
+
+		for (const link of links) {
+			if (!link.isExternal || !link.isImage) continue;
+			try {
+				let result = uploadedUrls.get(link.path);
+				if (!result) {
+					const response = await requestUrl({ url: link.path, method: "GET" });
+					const mimeType = (
+						response.headers["content-type"] || "image/png"
+					).split(";")[0].trim();
+					let filename = this.filenameFromUrl(link.path);
+					if (!/\.[a-z0-9]{1,10}$/i.test(filename)) {
+						filename += this.extensionForMimeType(mimeType);
+					}
+					const fileToUpload = new File(
+						[new Blob([response.arrayBuffer], { type: mimeType })],
+						filename,
+						{ type: mimeType },
+					);
+					result = await this.uploader.uploadFile(
+						fileToUpload,
+						undefined,
+						noteInfo,
+					);
+					uploadedUrls.set(link.path, result);
+				}
+
+				newContent = newContent.replace(
+					link.raw,
+					() => `![${result?.displayName}](${result?.url})`,
+				);
+				uploadedCount++;
+			} catch (error) {
+				console.error(`上传外链图片失败: ${link.path}`, error);
+				failedCount++;
+			}
+		}
+
+		return { content: newContent, uploadedCount, failedCount };
+	}
+
+	private async syncNoteAttachments(
+		file: TFile,
+		notify = true,
+	): Promise<{ uploadedCount: number; failedCount: number }> {
+		const content = await this.app.vault.read(file);
+		const links = this.extractAttachmentLinks(content);
+		const localResult = await this.uploadLocalAttachmentLinks(
+			file,
+			content,
+			links,
+		);
+		const externalResult = await this.uploadExternalImageLinks(
+			file,
+			localResult.content,
+			links,
+		);
+		const uploadedCount = localResult.uploadedCount + externalResult.uploadedCount;
+		const failedCount = localResult.failedCount + externalResult.failedCount;
+
+		if (uploadedCount > 0) {
+			await this.app.vault.modify(file, externalResult.content);
+			if (notify) {
+				new Notice(
+					`成功同步 ${uploadedCount} 个附件到 COS${
+						failedCount > 0 ? `，${failedCount} 个失败` : ""
+					}`,
+				);
+			}
+		} else if (notify && failedCount > 0) {
+			new Notice(`未能同步附件，${failedCount} 个链接失败或不受支持`);
+		} else if (notify) {
+			new Notice("未找到可同步的本地附件或外链图片");
+		}
+
+		return { uploadedCount, failedCount };
+	}
+
+	private async showOperationConfirm(
+		title: string,
+		message: string,
+	): Promise<boolean> {
+		return new Promise((resolve) => {
+			new OperationConfirmModal(this.app, title, message, resolve).open();
+		});
+	}
+
+	private async syncAllVaultAttachments(): Promise<void> {
+		const notes = this.app.vault
+			.getMarkdownFiles()
+			.filter((file) => !file.name.endsWith("-backup.md"));
+		let uploadedCount = 0;
+		let failedCount = 0;
+		let noteFailures = 0;
+
+		new Notice(`开始批量同步 ${notes.length} 篇笔记中的附件…`);
+		for (const note of notes) {
+			try {
+				const result = await this.syncNoteAttachments(note, false);
+				uploadedCount += result.uploadedCount;
+				failedCount += result.failedCount;
+			} catch (error) {
+				console.error(`批量同步笔记失败: ${note.path}`, error);
+				noteFailures++;
+			}
+		}
+
+		new Notice(
+			`批量附件同步完成：上传 ${uploadedCount} 个${
+				failedCount > 0 ? `，${failedCount} 个链接失败` : ""
+			}${noteFailures > 0 ? `，${noteFailures} 篇笔记处理失败` : ""}`,
+		);
+	}
+
+	private async downloadAllCosAttachments(): Promise<void> {
+		const notes = this.app.vault.getMarkdownFiles();
+		let downloadedCount = 0;
+		let failedCount = 0;
+		let noteFailures = 0;
+
+		new Notice(`开始从 COS 下载 ${notes.length} 篇笔记中的附件…`);
+		for (const note of notes) {
+			try {
+				const result = await this.downloadCosAttachmentsInNote(note);
+				downloadedCount += result.downloadedCount;
+				failedCount += result.failedCount;
+			} catch (error) {
+				console.error(`批量下载笔记附件失败: ${note.path}`, error);
+				noteFailures++;
+			}
+		}
+
+		new Notice(
+			`批量下载完成：下载 ${downloadedCount} 个附件${
+				failedCount > 0 ? `，${failedCount} 个失败` : ""
+			}${noteFailures > 0 ? `，${noteFailures} 篇笔记处理失败` : ""}`,
+		);
+	}
+
+	private async downloadCosAttachmentsInNote(
+		file: TFile,
+	): Promise<{ downloadedCount: number; failedCount: number }> {
+		if (!this.uploader) throw new Error("COS 上传器未初始化");
+
+		const content = await this.app.vault.read(file);
+		const links = this.extractAttachmentLinks(content).filter(
+			(link) => link.isExternal && this.isCurrentCosUrl(link.path),
+		);
+		let newContent = content;
+		let downloadedCount = 0;
+		let failedCount = 0;
+		const downloadedFiles = new Map<string, TFile>();
+
+		for (const link of links) {
+			try {
+				let localFile = downloadedFiles.get(link.path);
+				if (!localFile) {
+					const key = this.getCosObjectKeyFromUrl(link.path);
+					if (!key) throw new Error("无法解析 COS 对象路径");
+					const data = await this.uploader.downloadObject(key);
+					const filename = this.sanitizeBackupFileName(
+						this.filenameFromUrl(link.path),
+					);
+					const targetPath = await this.app.fileManager.getAvailablePathForAttachment(
+						filename,
+						file.path,
+					);
+					localFile = await this.app.vault.createBinary(targetPath, data);
+					downloadedFiles.set(link.path, localFile);
+				}
+
+				const replacement = this.buildLocalAttachmentLink(link, localFile, file);
+				newContent = newContent.replace(link.raw, () => replacement);
+				downloadedCount++;
+			} catch (error) {
+				console.error(`下载 COS 附件失败: ${link.path}`, error);
+				failedCount++;
+			}
+		}
+
+		if (newContent !== content) {
+			await this.app.vault.modify(file, newContent);
+		}
+		return { downloadedCount, failedCount };
+	}
+
+	private buildLocalAttachmentLink(
+		link: AttachmentLink,
+		localFile: TFile,
+		sourceFile: TFile,
+	): string {
+		const localLink = this.app.metadataCache.fileToLinktext(
+			localFile,
+			sourceFile.path,
+		);
+		if (!this.isImageAttachment(localFile)) {
+			return `[${link.alt || localFile.name}](${localLink})`;
+		}
+		const width =
+			link.raw.match(/\|(\d+)\]\]$/)?.[1] ||
+			link.alt.match(/\*(\d+)$/)?.[1];
+		return `![[${localLink}${width ? `|${width}` : ""}]]`;
+	}
+
+	private isCurrentCosUrl(url: string): boolean {
+		try {
+			const parsedUrl = new URL(url);
+			const defaultHost = `${this.settings.bucket}.cos.${this.settings.region}.myqcloud.com`;
+			const customDomain = this.settings.customDomain.trim();
+			const customHost = customDomain
+				? new URL(
+						/^https?:\/\//i.test(customDomain)
+							? customDomain
+							: `https://${customDomain}`,
+					).hostname
+				: "";
+			return [defaultHost, customHost]
+				.filter(Boolean)
+				.some((host) => host.toLowerCase() === parsedUrl.hostname.toLowerCase());
+		} catch {
+			return false;
+		}
+	}
+
+	private getCosObjectKeyFromUrl(url: string): string | null {
+		try {
+			const key = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
+			if (!key || key.split("/").some((part) => part === "..")) return null;
+			return key;
+		} catch {
+			return null;
+		}
+	}
+
+	async syncMarkdownVault(): Promise<void> {
+		if (!this.uploader || this.markdownSyncInProgress) return;
+		this.markdownSyncInProgress = true;
+		const stats = { uploaded: 0, downloaded: 0, conflicts: 0, failed: 0 };
+
+		try {
+			this.settings.markdownSyncState ||= {};
+			const remoteObjects = await this.uploader.listObjectsWithPrefix(
+				`${this.markdownSyncRoot()}/`,
+			);
+			const remoteByKey = new Map(remoteObjects.map((object) => [object.key, object]));
+			const localFiles = this.app.vault
+				.getMarkdownFiles()
+				.filter((file) => !file.name.endsWith("-backup.md"));
+
+			for (const localFile of localFiles) {
+				const key = this.markdownObjectKey(localFile.path);
+				const remote = remoteByKey.get(key);
+				remoteByKey.delete(key);
+				try {
+					const result = await this.syncMarkdownFile(localFile, remote);
+					stats.uploaded += result.uploaded;
+					stats.downloaded += result.downloaded;
+					stats.conflicts += result.conflicts;
+				} catch (error) {
+					console.error(`同步 Markdown 失败: ${localFile.path}`, error);
+					stats.failed++;
+				}
+			}
+
+			for (const remote of remoteByKey.values()) {
+				const localPath = this.localPathFromMarkdownObjectKey(remote.key);
+				if (!localPath) continue;
+				try {
+					const remoteFile = await this.uploader.downloadTextObject(remote.key);
+					await this.ensureParentFolders(localPath);
+					const localFile = await this.app.vault.create(localPath, remoteFile.content);
+					this.settings.markdownSyncState[localFile.path] = {
+						localHash: this.contentHash(remoteFile.content),
+						remoteETag: remoteFile.eTag || remote.eTag,
+					};
+					stats.downloaded++;
+				} catch (error) {
+					console.error(`下载远端 Markdown 失败: ${remote.key}`, error);
+					stats.failed++;
+				}
+			}
+
+			await this.saveSettings();
+			new Notice(
+				`Markdown 同步完成：上传 ${stats.uploaded}，下载 ${stats.downloaded}${
+					stats.conflicts > 0 ? `，冲突副本 ${stats.conflicts}` : ""
+				}${stats.failed > 0 ? `，失败 ${stats.failed}` : ""}`,
+			);
+		} catch (error) {
+			console.error("Markdown 双向同步失败:", error);
+			new Notice(`Markdown 同步失败：${this.errorMessage(error)}`);
+		} finally {
+			this.markdownSyncInProgress = false;
+		}
+	}
+
+	private async syncMarkdownFile(
+		file: TFile,
+		remote?: { key: string; eTag: string; lastModified: string },
+	): Promise<{ uploaded: number; downloaded: number; conflicts: number }> {
+		if (!this.uploader) throw new Error("COS 上传器未初始化");
+
+		const localContent = await this.app.vault.read(file);
+		const localHash = this.contentHash(localContent);
+		const state = this.settings.markdownSyncState[file.path];
+		const key = this.markdownObjectKey(file.path);
+
+		if (!remote) {
+			const remoteETag = await this.uploader.uploadTextObject(key, localContent);
+			this.settings.markdownSyncState[file.path] = { localHash, remoteETag };
+			return { uploaded: 1, downloaded: 0, conflicts: 0 };
+		}
+
+		const remoteChanged = !state || state.remoteETag !== remote.eTag;
+		const localChanged = !state || state.localHash !== localHash;
+		if (!remoteChanged && !localChanged) {
+			return { uploaded: 0, downloaded: 0, conflicts: 0 };
+		}
+
+		const remoteFile = await this.uploader.downloadTextObject(key);
+		const remoteHash = this.contentHash(remoteFile.content);
+		if (remoteHash === localHash) {
+			this.settings.markdownSyncState[file.path] = {
+				localHash,
+				remoteETag: remoteFile.eTag || remote.eTag,
+			};
+			return { uploaded: 0, downloaded: 0, conflicts: 0 };
+		}
+
+		if (localChanged && !remoteChanged) {
+			const remoteETag = await this.uploader.uploadTextObject(key, localContent);
+			this.settings.markdownSyncState[file.path] = { localHash, remoteETag };
+			return { uploaded: 1, downloaded: 0, conflicts: 0 };
+		}
+
+		if (remoteChanged && !localChanged) {
+			await this.app.vault.modify(file, remoteFile.content);
+			this.settings.markdownSyncState[file.path] = {
+				localHash: remoteHash,
+				remoteETag: remoteFile.eTag || remote.eTag,
+			};
+			return { uploaded: 0, downloaded: 1, conflicts: 0 };
+		}
+
+		const remoteModified = Date.parse(remote.lastModified) || 0;
+		if (file.stat.mtime >= remoteModified) {
+			await this.createMarkdownConflictCopy(file, remoteFile.content, "remote");
+			const remoteETag = await this.uploader.uploadTextObject(key, localContent);
+			this.settings.markdownSyncState[file.path] = { localHash, remoteETag };
+			return { uploaded: 1, downloaded: 0, conflicts: 1 };
+		}
+
+		await this.createMarkdownConflictCopy(file, localContent, "local");
+		await this.app.vault.modify(file, remoteFile.content);
+		this.settings.markdownSyncState[file.path] = {
+			localHash: remoteHash,
+			remoteETag: remoteFile.eTag || remote.eTag,
+		};
+		return { uploaded: 0, downloaded: 1, conflicts: 1 };
+	}
+
+	private markdownSyncRoot(): string {
+		return [
+			this.settings.prefix.replace(/^\/+|\/+$/g, ""),
+			this.settings.markdownSyncPrefix.replace(/^\/+|\/+$/g, "") ||
+				".obsidian-imgur-notes",
+		]
+			.filter(Boolean)
+			.join("/");
+	}
+
+	private markdownObjectKey(localPath: string): string {
+		return `${this.markdownSyncRoot()}/${localPath}`;
+	}
+
+	private localPathFromMarkdownObjectKey(key: string): string | null {
+		const prefix = `${this.markdownSyncRoot()}/`;
+		if (!key.startsWith(prefix)) return null;
+		const localPath = key.substring(prefix.length);
+		if (
+			!localPath.endsWith(".md") ||
+			localPath.split("/").some((part) => !part || part === "." || part === "..")
+		) {
+			return null;
+		}
+		return localPath;
+	}
+
+	private async ensureParentFolders(path: string): Promise<void> {
+		const pathParts = path.split("/");
+		pathParts.pop();
+		let currentPath = "";
+		for (const pathPart of pathParts) {
+			currentPath = currentPath ? `${currentPath}/${pathPart}` : pathPart;
+			if (!this.app.vault.getAbstractFileByPath(currentPath)) {
+				await this.app.vault.createFolder(currentPath);
+			}
+		}
+	}
+
+	private async createMarkdownConflictCopy(
+		file: TFile,
+		content: string,
+		source: "local" | "remote",
+	): Promise<void> {
+		const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+		const directory = file.parent?.path || "";
+		const baseName = `${file.basename}.conflict-${source}-${timestamp}.md`;
+		let candidatePath = directory ? `${directory}/${baseName}` : baseName;
+		let counter = 1;
+		while (this.app.vault.getAbstractFileByPath(candidatePath)) {
+			const candidateName = `${file.basename}.conflict-${source}-${timestamp}-${counter}.md`;
+			candidatePath = directory ? `${directory}/${candidateName}` : candidateName;
+			counter++;
+		}
+		await this.app.vault.create(candidatePath, content);
+	}
+
+	private contentHash(content: string): string {
+		let hash = 2166136261;
+		for (let index = 0; index < content.length; index++) {
+			hash ^= content.charCodeAt(index);
+			hash = Math.imul(hash, 16777619);
+		}
+		return (hash >>> 0).toString(16);
+	}
+
+	private scheduleAutoUploadForNewAttachment(attachment: TFile): void {
+		if (
+			this.settings.manualUploadMode ||
+			!this.uploader ||
+			!this.isUploadableAttachment(attachment)
+		) {
+			return;
+		}
+
+		const existingTimer = this.pendingAutoUploads.get(attachment.path);
+		if (existingTimer) window.clearTimeout(existingTimer);
+
+		const attemptUpload = async (attempt: number) => {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (!(activeFile instanceof TFile) || activeFile.extension !== "md") {
+				this.pendingAutoUploads.delete(attachment.path);
+				return;
+			}
+
+			try {
+				const content = await this.app.vault.read(activeFile);
+				const matchingLink = this.extractAttachmentLinks(content).find(
+					(link) =>
+						!link.isExternal &&
+						this.findAttachmentFile(link.path, activeFile)?.path ===
+							attachment.path,
+				);
+				if (matchingLink) {
+					const result = await this.uploadLocalAttachmentLinks(
+						activeFile,
+						content,
+						[matchingLink],
+					);
+					if (result.uploadedCount > 0) {
+						await this.app.vault.modify(activeFile, result.content);
+						new Notice(`已自动上传附件：${attachment.name}`);
+					}
+					this.pendingAutoUploads.delete(attachment.path);
+					return;
+				}
+			} catch (error) {
+				console.error(`自动上传附件失败: ${attachment.path}`, error);
+				this.pendingAutoUploads.delete(attachment.path);
+				return;
+			}
+
+			if (attempt >= 2) {
+				this.pendingAutoUploads.delete(attachment.path);
+				return;
+			}
+			const timer = window.setTimeout(() => {
+				void attemptUpload(attempt + 1);
+			}, 500);
+			this.pendingAutoUploads.set(attachment.path, timer);
+		};
+
+		const timer = window.setTimeout(() => {
+			void attemptUpload(0);
+		}, 500);
+		this.pendingAutoUploads.set(attachment.path, timer);
+	}
+
+	private filenameFromUrl(url: string): string {
+		try {
+			return (
+				decodeURIComponent(new URL(url).pathname.split("/").pop() || "external-image")
+					.replace(/\.\./g, ".")
+					.replace(/\s/g, "") || "external-image"
+			);
+		} catch {
+			return "external-image";
+		}
+	}
+
+	private extensionForMimeType(mimeType: string): string {
+		const extensions: Record<string, string> = {
+			"image/gif": ".gif",
+			"image/jpeg": ".jpg",
+			"image/jpg": ".jpg",
+			"image/png": ".png",
+			"image/svg+xml": ".svg",
+			"image/webp": ".webp",
+		};
+		return extensions[mimeType.toLowerCase()] || ".png";
+	}
+
+	private errorMessage(error: unknown): string {
+		return error instanceof Error ? error.message : String(error);
 	}
 
 	// 转义正则表达式特殊字符
@@ -2484,17 +3446,16 @@ class ImgurSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("自定义域名")
 			.setDesc(
-				"可选。设置后，生成的图片链接将使用此域名替换默认的 COS 域名。例如：img.example.com 或 <bucket>.cos.ap-singapore.myqcloud.com（不含 https://，结尾不加斜杠）",
+				"可选。生成链接时使用此域名，例如：https://img.example.com。若仅配置 HTTP，可填写 http://img.example.com；未写协议时默认 HTTPS。",
 			)
 			.addText((text) =>
 				text
-					.setPlaceholder("例如：img.example.com")
+					.setPlaceholder("例如：https://img.example.com")
 					.setValue(this.plugin.settings.customDomain)
 					.onChange(async (value) => {
-						// 去除协议头和末尾斜杠
-						let domain = value.trim();
-						domain = domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-						this.plugin.settings.customDomain = domain;
+						this.plugin.settings.customDomain = value
+							.trim()
+							.replace(/\/+$/, "");
 						await this.plugin.saveSettings();
 					}),
 			);
@@ -2653,7 +3614,7 @@ class ImgurSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("启用规则图片命名")
 			.setDesc(
-				"开启后，上传的图片将按格式命名：笔记名-时间戳-笔记图片序号。例如：好用的开源工具-2026-0211-16:08:52-1.png",
+				"开启后按“上传命名模板”生成文件名与子目录；关闭则继续使用原有的时间戳命名。",
 			)
 			.addToggle((toggle) => {
 				toggle
@@ -2665,6 +3626,84 @@ class ImgurSettingTab extends PluginSettingTab {
 							new Notice("已开启规则图片命名");
 						}
 					});
+			});
+
+		new Setting(containerEl)
+			.setName("上传命名模板")
+			.setDesc(
+				"支持子目录和变量：{year}、{month}/{mon}、{day}、{timestamp}、{notename}、{counter}、{random}、{filename}（含扩展名）、{basename}、{ext}。例如：{year}/{mon}/{day}/{filename} 或 {notename}-{counter}{ext}。",
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder("{notename}-{timestamp}-{counter}")
+					.setValue(this.plugin.settings.namingPattern)
+					.onChange(async (value) => {
+						this.plugin.settings.namingPattern = value.trim();
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("手动上传模式")
+			.setDesc(
+				"开启后，拖拽和粘贴只由 Obsidian 保存为本地附件；选中一个或多个本地链接后右键“上传附件到 COS”即可按需上传。",
+			)
+			.addToggle((toggle) => {
+				toggle
+					.setValue(this.plugin.settings.manualUploadMode)
+					.onChange(async (value) => {
+						this.plugin.settings.manualUploadMode = value;
+						await this.plugin.saveSettings();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("启用 Markdown 双向同步")
+			.setDesc(
+				"开启后，插件启动时及每 5 分钟同步本地与 COS 中的 Markdown 笔记。发生双方改动时保留 conflict 副本，删除不会自动传播。",
+			)
+			.addToggle((toggle) => {
+				toggle
+					.setValue(this.plugin.settings.markdownSyncEnabled)
+					.onChange(async (value) => {
+						this.plugin.settings.markdownSyncEnabled = value;
+						await this.plugin.saveSettings();
+						if (value) {
+							new Notice(
+								"已开启 Markdown 双向同步；可在命令面板立即执行首次同步",
+							);
+						}
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("Markdown 同步路径")
+			.setDesc(
+				"COS 中保存 Markdown 笔记的子目录，会与“存储路径前缀”拼接。默认值可避免与普通附件混在一起。",
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder(".obsidian-imgur-notes")
+					.setValue(this.plugin.settings.markdownSyncPrefix)
+					.onChange(async (value) => {
+						this.plugin.settings.markdownSyncPrefix = value
+							.trim()
+							.replace(/^\/+|\/+$/g, "");
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("立即同步 Markdown")
+			.setDesc("手动执行一次本地与 COS 的双向 Markdown 同步。")
+			.addButton((button) => {
+				button.setButtonText("开始同步").onClick(async () => {
+					if (!this.plugin.uploader) {
+						new Notice("请先配置 COS 设置");
+						return;
+					}
+					await this.plugin.syncMarkdownVault();
+				});
 			});
 
 		// 多格式文件上传开关
@@ -2899,49 +3938,39 @@ class COSUploader {
 		});
 
 		const originalName = file.name;
-		const extension = originalName.split(".").pop();
+		const extensionIndex = originalName.lastIndexOf(".");
+		const extension =
+			extensionIndex > 0 ? originalName.substring(extensionIndex + 1) : "";
 
 		let fileName: string;
 		let displayName: string;
 
+		let fullPath: string;
+
 		// 如果启用自定义命名且有笔记信息
 		if (this.settings.enableCustomNaming && noteInfo) {
-			// 获取当前计数并递增
-			const currentCount =
-				this.noteImageCounter.get(noteInfo.notePath) || 0;
-			const newCount = currentCount + 1;
-			this.noteImageCounter.set(noteInfo.notePath, newCount);
-
-			// 生成时间戳：2026-0211-16:08:52 格式
-			const now = new Date();
-			const year = now.getFullYear();
-			const month = String(now.getMonth() + 1).padStart(2, "0");
-			const day = String(now.getDate()).padStart(2, "0");
-			const hours = String(now.getHours()).padStart(2, "0");
-			const minutes = String(now.getMinutes()).padStart(2, "0");
-			const seconds = String(now.getSeconds()).padStart(2, "0");
-			const timestamp = `${year}-${month}${day}-${hours}:${minutes}:${seconds}`;
-
-			// 处理笔记名：移除空格
-			const cleanNoteName = noteInfo.noteName.replace(/\s+/g, "");
-
-			// 生成文件名：笔记名-时间戳-NoteID
-			displayName = `${cleanNoteName}-${timestamp}-${newCount}`;
-			fileName = `${displayName}.${extension}`;
-			console.log("使用自定义命名:", fileName);
+			const customPath = this.buildCustomUploadPath(
+				originalName,
+				extension,
+				noteInfo,
+			);
+			fileName = customPath.split("/").pop() || customPath;
+			displayName = this.getDisplayName(fileName);
+			const prefix = this.settings.prefix.replace(/^\/+|\/+$/g, "");
+			fullPath = [prefix, customPath].filter(Boolean).join("/");
+			console.log("使用自定义命名:", fullPath);
 		} else {
 			// 默认命名方式
-			const nameWithoutExt = originalName.substring(
-				0,
-				originalName.lastIndexOf("."),
-			);
+			const nameWithoutExt =
+				extensionIndex > 0
+					? originalName.substring(0, extensionIndex)
+					: originalName;
 			const processedName = nameWithoutExt.replace(/\s+/g, "-");
 			displayName = `${Date.now()}-${processedName}`;
-			fileName = `${displayName}.${extension}`;
+			fileName = extension ? `${displayName}.${extension}` : displayName;
+			const prefix = this.settings.prefix ? `${this.settings.prefix}/` : "";
+			fullPath = `${prefix}${fileName}`;
 		}
-
-		const prefix = this.settings.prefix ? `${this.settings.prefix}/` : "";
-		const fullPath = `${prefix}${fileName}`;
 
 		console.log("上传路径:", fullPath);
 
@@ -2993,6 +4022,76 @@ class COSUploader {
 		});
 	}
 
+	private buildCustomUploadPath(
+		originalName: string,
+		extension: string,
+		noteInfo: { noteName: string; notePath: string },
+	): string {
+		const currentCount = this.noteImageCounter.get(noteInfo.notePath) || 0;
+		const counter = currentCount + 1;
+		this.noteImageCounter.set(noteInfo.notePath, counter);
+
+		const now = new Date();
+		const year = String(now.getFullYear());
+		const month = String(now.getMonth() + 1).padStart(2, "0");
+		const day = String(now.getDate()).padStart(2, "0");
+		const hours = String(now.getHours()).padStart(2, "0");
+		const minutes = String(now.getMinutes()).padStart(2, "0");
+		const seconds = String(now.getSeconds()).padStart(2, "0");
+		const timestamp = `${year}-${month}${day}-${hours}:${minutes}:${seconds}`;
+		const extensionIndex = originalName.lastIndexOf(".");
+		const basename = (
+			extensionIndex > 0
+				? originalName.substring(0, extensionIndex)
+				: originalName
+		).replace(/\s+/g, "-");
+		const filename = originalName.replace(/\s+/g, "-");
+		const variables: Record<string, string> = {
+			year,
+			month,
+			mon: month,
+			day,
+			timestamp,
+			notename: noteInfo.noteName.replace(/\s+/g, ""),
+			counter: String(counter),
+			random: Math.random().toString(36).slice(2, 10),
+			filename,
+			basename,
+			ext: extension ? `.${extension}` : "",
+		};
+		const template =
+			this.settings.namingPattern.trim() ||
+			"{notename}-{timestamp}-{counter}";
+		let path = template.replace(/\{([a-z]+)\}/gi, (token, name: string) => {
+			return variables[name.toLowerCase()] ?? token;
+		});
+		path = path
+			.replace(/\\/g, "/")
+			.split("/")
+			.filter((segment) => segment && segment !== "." && segment !== "..")
+			.join("/");
+		if (!path) path = `${variables.notename}-${timestamp}-${counter}`;
+
+		const lastSegment = path.split("/").pop() || "";
+		if (extension && !/\.[^./]+$/.test(lastSegment)) {
+			path += `.${extension}`;
+		}
+		return path;
+	}
+
+	private getDisplayName(fileName: string): string {
+		const extensionIndex = fileName.lastIndexOf(".");
+		return extensionIndex > 0 ? fileName.substring(0, extensionIndex) : fileName;
+	}
+
+	private customDomainOrigin(): string | null {
+		const configuredDomain = this.settings.customDomain.trim();
+		if (!configuredDomain) return null;
+		return /^https?:\/\//i.test(configuredDomain)
+			? configuredDomain.replace(/\/+$/, "")
+			: `https://${configuredDomain.replace(/\/+$/, "")}`;
+	}
+
 	private getSignedUrl(
 		fileName: string,
 		prefix?: string,
@@ -3015,10 +4114,8 @@ class COSUploader {
 			const bucket = this.settings.bucket;
 			const region = this.settings.region;
 			const defaultHost = `${bucket}.cos.${region}.myqcloud.com`;
-			const host = this.settings.customDomain
-				? this.settings.customDomain
-				: defaultHost;
-			const cleanUrl = `https://${host}/${key}`;
+			const origin = this.customDomainOrigin() || `https://${defaultHost}`;
+			const cleanUrl = `${origin}/${key}`;
 			console.log("公有读URL生成成功:", cleanUrl);
 			return Promise.resolve(cleanUrl);
 		}
@@ -3045,12 +4142,12 @@ class COSUploader {
 						(data.Url.indexOf("?") > -1 ? "&" : "?") +
 						"response-content-disposition=inline";
 
-					// 如果配置了自定义域名，替换默认 COS 域名
-					if (this.settings.customDomain) {
-						const defaultHost = `${this.settings.bucket}.cos.${this.settings.region}.myqcloud.com`;
+					// 自定义域名可显式使用 HTTP；未带协议时保持 HTTPS 兼容旧配置。
+					const customOrigin = this.customDomainOrigin();
+					if (customOrigin) {
 						finalUrl = finalUrl.replace(
-							`https://${defaultHost}`,
-							`https://${this.settings.customDomain}`,
+							/^https?:\/\/[^/]+/i,
+							customOrigin,
 						);
 					}
 
@@ -3063,6 +4160,78 @@ class COSUploader {
 
 	async refreshSignedUrl(fileName: string): Promise<string> {
 		return this.getSignedUrl(fileName, this.settings.prefix + "/");
+	}
+
+	async uploadTextObject(key: string, content: string): Promise<string> {
+		const result = await this.cos.putObject({
+			Bucket: this.settings.bucket,
+			Region: this.settings.region,
+			Key: key,
+			Body: content,
+			ContentType: "text/markdown; charset=utf-8",
+		});
+		return result.ETag || "";
+	}
+
+	async downloadTextObject(
+		key: string,
+	): Promise<{ content: string; eTag: string }> {
+		const result = await this.cos.getObject({
+			Bucket: this.settings.bucket,
+			Region: this.settings.region,
+			Key: key,
+			DataType: "text",
+		});
+		return {
+			content: await this.objectBodyToText(result.Body),
+			eTag: result.ETag || "",
+		};
+	}
+
+	async downloadObject(key: string): Promise<ArrayBuffer> {
+		const result = await this.cos.getObject({
+			Bucket: this.settings.bucket,
+			Region: this.settings.region,
+			Key: key,
+			DataType: "arraybuffer",
+		});
+		if (result.Body instanceof ArrayBuffer) return result.Body;
+		if (result.Body instanceof Blob) return result.Body.arrayBuffer();
+		return new TextEncoder().encode(result.Body).buffer;
+	}
+
+	async listObjectsWithPrefix(
+		prefix: string,
+	): Promise<Array<{ key: string; eTag: string; lastModified: string }>> {
+		const objects: Array<{ key: string; eTag: string; lastModified: string }> =
+			[];
+		let marker: string | undefined;
+		do {
+			const result = await this.cos.getBucket({
+				Bucket: this.settings.bucket,
+				Region: this.settings.region,
+				Prefix: prefix,
+				Marker: marker,
+				MaxKeys: 1000,
+			});
+			for (const object of result.Contents || []) {
+				objects.push({
+					key: object.Key,
+					eTag: object.ETag || "",
+					lastModified: object.LastModified,
+				});
+			}
+			marker = result.IsTruncated === "true" ? result.NextMarker : undefined;
+		} while (marker);
+		return objects;
+	}
+
+	private async objectBodyToText(
+		body: string | Blob | ArrayBuffer,
+	): Promise<string> {
+		if (typeof body === "string") return body;
+		if (body instanceof Blob) return body.text();
+		return new TextDecoder().decode(body);
 	}
 
 	//#region COS 图片管理
@@ -3611,6 +4780,51 @@ class ImageManagerModal extends Modal {
 		contentEl.empty();
 	}
 }
+// 通用确认对话框
+class OperationConfirmModal extends Modal {
+	private resolved = false;
+
+	constructor(
+		app: App,
+		private title: string,
+		private message: string,
+		private resolve: (value: boolean) => void,
+	) {
+		super(app);
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl("h2", { text: this.title });
+		contentEl.createEl("p", { text: this.message });
+
+		const buttonContainer = contentEl.createDiv("delete-confirm-buttons");
+		new ButtonComponent(buttonContainer).setButtonText("取消").onClick(() => {
+			this.setResult(false);
+			this.close();
+		});
+		new ButtonComponent(buttonContainer)
+			.setButtonText("确认执行")
+			.setCta()
+			.onClick(() => {
+				this.setResult(true);
+				this.close();
+			});
+	}
+
+	onClose() {
+		this.setResult(false);
+		this.contentEl.empty();
+	}
+
+	private setResult(value: boolean) {
+		if (this.resolved) return;
+		this.resolved = true;
+		this.resolve(value);
+	}
+}
+
 // 删除确认对话框
 class DeleteConfirmModal extends Modal {
 	private count: number;
