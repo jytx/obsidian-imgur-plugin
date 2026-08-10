@@ -4,7 +4,25 @@
 这是一个用于 Obsidian 的图片上传插件，可将笔记中的图片自动上传到腾讯云 COS，实现云端存储、管理与备份。
 
 <details>
-<summary>新增功能 (2026-03-26)</summary>
+<summary>1.3.0 新增功能</summary>
+
+- 修复外链图片同步时受 CORS 限制的问题，支持更多网页剪藏场景
+
+- 支持自定义域名保留 `http://` 协议
+
+- 支持上传命名模板与按日期分目录，例如 `{year}/{mon}/{day}/{filename}`
+
+- 支持手动上传模式：先保存本地附件，再选中链接按需上传到 COS
+
+- 支持 Android / iOS 从附件按钮插入文件后的自动上传兜底
+
+- 支持命令面板全库批量上传本地附件，以及将当前 COS 链接批量下载回 Obsidian 附件目录
+
+- 支持 Markdown 笔记与 COS 的安全双向同步；双方同时修改时会保留 conflict 副本，删除不会自动传播
+
+- 笔记重命名时会同步本地备份目录，Markdown 表格中的 `*width` 图片宽度也能正确渲染
+
+### 历史功能（2026-03-26）
 
 - 支持拖拽/粘贴上传多格式文件（PDF、MP3、MP4、WAV、DOC、DOCX、XLS、XLSX、PPT、PPTX、ZIP、MOV、WebM）
 
