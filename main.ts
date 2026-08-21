@@ -451,7 +451,10 @@ export default class ImgurPlugin extends Plugin {
 								const externalMarkdownImages =
 									markdownMatches.filter((match) => {
 										const imagePath = match[2];
-										return imagePath.startsWith("http");
+										return (
+											imagePath.startsWith("http") &&
+											!this.isCurrentCosUrl(imagePath)
+										);
 									});
 
 								const allLocalImages = [
@@ -2328,7 +2331,13 @@ export default class ImgurPlugin extends Plugin {
 		};
 
 		for (const link of links) {
-			if (!link.isExternal || !link.isImage) continue;
+			if (
+				!link.isExternal ||
+				!link.isImage ||
+				this.isCurrentCosUrl(link.path)
+			) {
+				continue;
+			}
 			try {
 				let result = uploadedUrls.get(link.path);
 				if (!result) {
